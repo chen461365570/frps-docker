@@ -1,41 +1,23 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# 仿宝塔 Docker 版 FRPS 一键部署与管理脚本
-# 特点：
-#   1. 无需安装宝塔面板，纯 Docker Compose 部署，轻量干净
-#   2. 复刻宝塔固定端口方案（默认 7000 通信 / 7500 面板 / 8080 HTTP / 8443 HTTPS）
-#   3. 复刻宝塔 FRPS 凭证管理（自动生成或固定自定义 Token 与面板账密，随时查看/修改）
-#   4. 一键输出客户端 frpc.toml 对接模板，支持快捷命令 frps-ctl 管理
-# ==============================================================================
+# FRPS 原生服务安装与管理。保留原脚本文件名以兼容现有下载地址。
+set -eu
+umask 077
 
-set -u
-
-# ========================== 可按需固定的默认配置 ==========================
-# 若希望换服务器也能用同一套固定端口与凭证，可直接改这里，或通过环境变量传入
-INSTALL_DIR="${FRPS_DIR:-/opt/frps}"
-CONTAINER_NAME="${FRPS_CONTAINER_NAME:-frps}"
-DOCKER_IMAGE="${FRPS_IMAGE:-snowdreamtech/frps:latest}"
-
+UNIT_FILE=/etc/systemd/system/frps.service
+INSTALL_DIR="${FRPS_DIR:-}"
 DEFAULT_BIND_PORT="${FRPS_BIND_PORT:-7000}"              # 客户端连接通信端口
 DEFAULT_DASHBOARD_PORT="${FRPS_DASHBOARD_PORT:-7500}"    # Web 管理后台端口
 DEFAULT_VHOST_HTTP_PORT="${FRPS_HTTP_PORT:-8080}"        # HTTP 穿透端口（填 0 关闭）
 DEFAULT_VHOST_HTTPS_PORT="${FRPS_HTTPS_PORT:-8443}"      # HTTPS 穿透端口（填 0 关闭）
 DEFAULT_ALLOW_PORTS="${FRPS_ALLOW_PORTS:-10000-60000}"   # 允许客户端映射的端口段（留空不限制）
-DEFAULT_NET_MODE="${FRPS_NET_MODE:-host}"                # host（推荐）或 bridge（固定端口映射）
 
 DEFAULT_DASHBOARD_USER="${FRPS_USER:-admin}"             # 面板登录账号
 DEFAULT_DASHBOARD_PWD="${FRPS_PWD:-}"                    # 面板登录密码（留空则自动生成随机强密码）
 DEFAULT_AUTH_TOKEN="${FRPS_TOKEN:-}"                     # 通信凭证 Token（留空则自动生成随机 32 位凭证）
 
 SHORTCUT_PATH="/usr/local/bin/frps-ctl"
-ENV_FILE="${INSTALL_DIR}/.env"
-CONF_FILE="${INSTALL_DIR}/frps.toml"
-COMPOSE_FILE="${INSTALL_DIR}/docker-compose.yml"
-CRED_FILE="${INSTALL_DIR}/credentials.txt"
 
 AUTO_YES=0
-COMPOSE_CMD=""
-COMPOSE_IS_V2=1
 
 # ========================== 终端颜色 ==========================
 RED='\033[0;31m'
@@ -113,61 +95,33 @@ get_public_ip() {
     hostname -I 2>/dev/null | awk '{print $1}' || echo "你的服务器公网IP"
 }
 
-detect_compose() {
-    if docker compose version >/dev/null 2>&1; then
-        COMPOSE_CMD="docker compose"
-        COMPOSE_IS_V2=1
-        return 0
-    elif command -v docker-compose >/dev/null 2>&1; then
-        COMPOSE_CMD="docker-compose"
-        COMPOSE_IS_V2=0
-        return 0
+# 从官方发布包提取并校验当前架构的 frps。
+download_binary() {
+    local dest="$1" version="${FRPS_VERSION:-}" arch base archive sum url
+    case "$(uname -m)" in
+        x86_64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        armv7l) arch=arm_hf ;;
+        i?86) arch=386 ;;
+        *) error "暂不支持架构 $(uname -m)"; return 1 ;;
+    esac
+    url=https://github.com/fatedier/frp/releases
+    if [[ -z "$version" ]]; then
+        version=$(curl -fsSLI --retry 2 -o /dev/null -w '%{url_effective}' "$url/latest")
+        version=${version##*/}
     fi
-    return 1
-}
-
-ensure_docker() {
-    if ! command -v docker >/dev/null 2>&1; then
-        warn "未检测到 Docker。"
-        if [[ "$AUTO_YES" -eq 0 ]]; then
-            read -rp "是否自动安装 Docker？[Y/n]: " install_dk
-            install_dk="${install_dk:-Y}"
-            if [[ ! "$install_dk" =~ ^[Yy]$ ]]; then
-                error "已取消安装，请先手动安装 Docker 后重试。"
-                exit 1
-            fi
-        fi
-        info "正在安装 Docker..."
-        if curl -fsSL https://get.docker.com | sh; then
-            success "Docker 安装完成。"
-        else
-            warn "官方源安装失败，尝试使用阿里云镜像源安装..."
-            curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun || {
-                error "Docker 安装失败，请检查网络连接后手动安装。"
-                exit 1
-            }
-        fi
-        systemctl enable --now docker >/dev/null 2>&1 || true
-    fi
-
-    if ! systemctl is-active --quiet docker 2>/dev/null; then
-        info "正在启动 Docker 服务..."
-        systemctl start docker >/dev/null 2>&1 || service docker start >/dev/null 2>&1 || true
-    fi
-
-    if ! detect_compose; then
-        error "未检测到 docker compose 插件或 docker-compose，请升级 Docker 或安装 docker-compose-plugin。"
-        exit 1
-    fi
-}
-
-install_shortcut() {
-    local self_path
-    self_path="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
-    if [[ -f "$self_path" && "$self_path" != "$SHORTCUT_PATH" ]]; then
-        cp -f "$self_path" "$SHORTCUT_PATH"
-        chmod +x "$SHORTCUT_PATH"
-    fi
+    version=${version#v}
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { error "无效的 FRP 版本号"; return 1; }
+    base="frp_${version}_linux_${arch}"
+    archive="${base}.tar.gz"
+    url="$url/download/v$version"
+    curl -fsSL --retry 2 "$url/$archive" -o "$dest/$archive"
+    curl -fsSL --retry 2 "$url/frp_sha256_checksums.txt" -o "$dest/checksums"
+    sum=$(awk -v f="$archive" '$2 == f {print $1}' "$dest/checksums")
+    [[ "$sum" =~ ^[a-fA-F0-9]{64}$ ]] || { error "发布清单中缺少 $archive 的校验值"; return 1; }
+    (cd "$dest" && printf '%s  %s\n' "$sum" "$archive" | sha256sum -c -)
+    tar -xOf "$dest/$archive" "$base/frps" > "$dest/frps"
+    chmod 755 "$dest/frps"
 }
 
 load_env() {
@@ -181,15 +135,10 @@ load_env() {
 
 # ========================== 配置文件生成 ==========================
 write_configs() {
-    mkdir -p "$INSTALL_DIR"
-    chmod 700 "$INSTALL_DIR"
-
+    local stage="$1"
     # 1. 写入持久化 .env（供脚本后续查看与修改）
-    cat >"$ENV_FILE" <<EOF
+    cat >"$stage/.env" <<EOF
 # FRPS 部署参数（由 frps-ctl 自动维护）
-DOCKER_IMAGE=$(printf '%q' "$CUR_IMAGE")
-CONTAINER_NAME=$(printf '%q' "$CONTAINER_NAME")
-NET_MODE=$(printf '%q' "$CUR_NET_MODE")
 BIND_PORT=$(printf '%q' "$CUR_BIND_PORT")
 DASHBOARD_PORT=$(printf '%q' "$CUR_DASHBOARD_PORT")
 VHOST_HTTP_PORT=$(printf '%q' "$CUR_VHOST_HTTP_PORT")
@@ -199,7 +148,6 @@ DASHBOARD_USER=$(printf '%q' "$CUR_DASHBOARD_USER")
 DASHBOARD_PWD=$(printf '%q' "$CUR_DASHBOARD_PWD")
 AUTH_TOKEN=$(printf '%q' "$CUR_AUTH_TOKEN")
 EOF
-    chmod 600 "$ENV_FILE"
 
     # 2. 写入新版 frps.toml（兼容 FRP v0.52+ / v0.6x）
     local esc_user esc_pwd esc_token
@@ -247,55 +195,15 @@ EOF
             fi
             echo ""
         fi
-        echo "# 日志输出到控制台，由 Docker 统一轮转管理"
+        echo "# 日志输出到控制台，由 journald 管理"
         echo "log.to = \"console\""
         echo "log.level = \"info\""
-    } >"$CONF_FILE"
-    chmod 600 "$CONF_FILE"
+    } >"$stage/frps.toml"
 
-    # 3. 写入 docker-compose.yml
-    {
-        if [[ "$COMPOSE_IS_V2" -eq 0 ]]; then
-            echo "version: '3.8'"
-            echo ""
-        fi
-        echo "services:"
-        echo "  frps:"
-        echo "    image: ${CUR_IMAGE}"
-        echo "    container_name: ${CONTAINER_NAME}"
-        echo "    restart: unless-stopped"
-        echo "    environment:"
-        echo "      - TZ=Asia/Shanghai"
-        if [[ "$CUR_NET_MODE" == "host" ]]; then
-            echo "    network_mode: host"
-        else
-            echo "    ports:"
-            echo "      - \"${CUR_BIND_PORT}:${CUR_BIND_PORT}/tcp\""
-            echo "      - \"${CUR_BIND_PORT}:${CUR_BIND_PORT}/udp\""
-            echo "      - \"${CUR_DASHBOARD_PORT}:${CUR_DASHBOARD_PORT}/tcp\""
-            if [[ "$CUR_VHOST_HTTP_PORT" != "0" ]]; then
-                echo "      - \"${CUR_VHOST_HTTP_PORT}:${CUR_VHOST_HTTP_PORT}/tcp\""
-            fi
-            if [[ "$CUR_VHOST_HTTPS_PORT" != "0" ]]; then
-                echo "      - \"${CUR_VHOST_HTTPS_PORT}:${CUR_VHOST_HTTPS_PORT}/tcp\""
-            fi
-            if [[ -n "$CUR_ALLOW_PORTS" ]]; then
-                echo "      - \"${CUR_ALLOW_PORTS}:${CUR_ALLOW_PORTS}/tcp\""
-            fi
-        fi
-        echo "    volumes:"
-        echo "      - ./frps.toml:/etc/frp/frps.toml:ro"
-        echo "    logging:"
-        echo "      driver: json-file"
-        echo "      options:"
-        echo "        max-size: \"10m\""
-        echo "        max-file: \"3\""
-    } >"$COMPOSE_FILE"
-
-    # 4. 写入凭证卡片文件
+    # 3. 写入凭证和客户端示例
     local pub_ip
     pub_ip="$(get_public_ip)"
-    cat >"$CRED_FILE" <<EOF
+    cat >"$stage/credentials.txt" <<EOF
 ============================================================
                  FRPS 服务端凭证与连接信息
 ============================================================
@@ -308,7 +216,7 @@ EOF
 HTTP 穿透端口: $( [[ "$CUR_VHOST_HTTP_PORT" == "0" ]] && echo "未启用" || echo "$CUR_VHOST_HTTP_PORT" )
 HTTPS穿透端口: $( [[ "$CUR_VHOST_HTTPS_PORT" == "0" ]] && echo "未启用" || echo "$CUR_VHOST_HTTPS_PORT" )
 允许映射端口 : ${CUR_ALLOW_PORTS:-不限制}
-容器网络模式 : ${CUR_NET_MODE}
+服务管理方式 : systemd
 配置目录路径 : ${INSTALL_DIR}
 ============================================================
 
@@ -328,7 +236,6 @@ localPort = 22
 remotePort = $( [[ "$CUR_ALLOW_PORTS" =~ ^([0-9]+) ]] && echo "${BASH_REMATCH[1]}" || echo "10022" )
 ------------------------------------------------------------
 EOF
-    chmod 600 "$CRED_FILE"
 }
 
 open_firewall() {
@@ -366,23 +273,6 @@ open_firewall() {
     fi
 }
 
-deploy_container() {
-    info "正在拉取镜像并启动 ${CONTAINER_NAME} 容器..."
-    (
-        cd "$INSTALL_DIR"
-        $COMPOSE_CMD pull
-        $COMPOSE_CMD up -d --force-recreate
-    )
-    sleep 2
-    if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
-        success "FRPS 容器启动成功！"
-    else
-        error "FRPS 容器启动异常，最近日志如下："
-        docker logs --tail 30 "$CONTAINER_NAME" 2>&1 || true
-        exit 1
-    fi
-}
-
 show_credentials() {
     if [[ ! -f "$CRED_FILE" ]]; then
         warn "尚未部署 FRPS 或凭证文件不存在。"
@@ -400,8 +290,6 @@ show_credentials() {
 # ========================== 交互收集参数 ==========================
 prompt_params() {
     # 优先沿用已有配置作为默认值，否则用脚本顶部默认值
-    local d_img="${DOCKER_IMAGE:-$DOCKER_IMAGE}"
-    local d_net="${NET_MODE:-$DEFAULT_NET_MODE}"
     local d_bind="${BIND_PORT:-$DEFAULT_BIND_PORT}"
     local d_dash="${DASHBOARD_PORT:-$DEFAULT_DASHBOARD_PORT}"
     local d_http="${VHOST_HTTP_PORT:-$DEFAULT_VHOST_HTTP_PORT}"
@@ -411,12 +299,11 @@ prompt_params() {
     local d_pwd="${DASHBOARD_PWD:-$DEFAULT_DASHBOARD_PWD}"
     local d_token="${AUTH_TOKEN:-$DEFAULT_AUTH_TOKEN}"
 
+    [[ "$d_allow" == none ]] && d_allow=""
     [[ -z "$d_pwd" ]] && d_pwd="$(gen_random 16)"
     [[ -z "$d_token" ]] && d_token="$(gen_random 32)"
 
     if [[ "$AUTO_YES" -eq 1 ]]; then
-        CUR_IMAGE="$d_img"
-        CUR_NET_MODE="$d_net"
         CUR_BIND_PORT="$d_bind"
         CUR_DASHBOARD_PORT="$d_dash"
         CUR_VHOST_HTTP_PORT="$d_http"
@@ -471,144 +358,203 @@ prompt_params() {
         warn "格式无效，请输入如 10000-60000 或单个端口，或填 none。"
     done
 
-    while true; do
-        read -rp "6. 容器网络模式 [host(推荐)/bridge] [${d_net}]: " input
-        CUR_NET_MODE="${input:-$d_net}"
-        if [[ "$CUR_NET_MODE" == "host" || "$CUR_NET_MODE" == "bridge" ]]; then
-            if [[ "$CUR_NET_MODE" == "bridge" && "$CUR_ALLOW_PORTS" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-                local span=$(( BASH_REMATCH[2] - BASH_REMATCH[1] ))
-                if (( span > 100 )); then
-                    warn "bridge 模式下映射超过 100 个端口 (${CUR_ALLOW_PORTS}) 会占用大量系统资源！"
-                    warn "建议改用 host 模式，或将端口范围缩小（如 20000-20020）。"
-                    read -rp "仍要继续使用 bridge 模式？[y/N]: " force_b
-                    [[ "$force_b" =~ ^[Yy]$ ]] && break
-                    continue
-                fi
-            fi
-            break
-        fi
-        warn "请输入 host 或 bridge。"
-    done
-
-    read -rp "7. 面板登录账号 [${d_user}]: " input
+    read -rp "6. 面板登录账号 [${d_user}]: " input
     CUR_DASHBOARD_USER="${input:-$d_user}"
 
-    read -rp "8. 面板登录密码 [${d_pwd}]: " input
+    read -rp "7. 面板登录密码 [${d_pwd}]: " input
     CUR_DASHBOARD_PWD="${input:-$d_pwd}"
 
-    read -rp "9. 通信认证凭证 Token [${d_token}]: " input
+    read -rp "8. 通信认证凭证 Token [${d_token}]: " input
     CUR_AUTH_TOKEN="${input:-$d_token}"
 
-    read -rp "10. Docker 镜像地址 [${d_img}]: " input
-    CUR_IMAGE="${input:-$d_img}"
 }
 
 # ========================== 业务功能 ==========================
-action_install() {
-    ensure_docker
-    load_env || true
-    prompt_params
-    write_configs
-    open_firewall
-    deploy_container
-    install_shortcut
-    show_credentials
+lock_changes() {
+    exec 9>/run/lock/frps-ctl.lock
+    flock -x 9
 }
 
-action_modify() {
-    if ! load_env; then
-        warn "尚未安装 FRPS，转为全新安装..."
-        action_install
-        return
+check_unit() {
+    local fragment
+    fragment=$(systemctl show frps.service -p FragmentPath --value)
+    if [[ -n "$fragment" || -e "$UNIT_FILE" ]]; then
+        [[ -f "$UNIT_FILE" && ( -z "$fragment" || "$fragment" == "$UNIT_FILE" ) ]] &&
+            grep -Fxq '# Managed by frps-ctl' "$UNIT_FILE" &&
+            grep -Fxq "WorkingDirectory=$INSTALL_DIR" "$UNIT_FILE" || {
+            error "发现其他 frps.service 或配置目录不匹配"; return 1;
+        }
     fi
-    ensure_docker
-    prompt_params
-    write_configs
-    open_firewall
-    deploy_container
-    show_credentials
 }
 
-action_reset_credentials() {
-    if ! load_env; then
-        error "尚未安装 FRPS，请先安装。"
-        return 1
+# 同一文件系统内原子替换，避免覆盖正在运行的可执行文件。
+publish_file() {
+    local src="$1" dest="$2" mode="$3" tmp
+    tmp=$(mktemp "${dest}.XXXXXX")
+    install -m "$mode" "$src" "$tmp" && mv -fT "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+}
+
+deploy() (
+    local op="$1" stage binary file i rc was_active=0 was_enabled=0 changed=0
+    local -a targets=() sources=() modes=()
+    lock_changes
+    check_unit
+    if [[ -d "$INSTALL_DIR" ]] &&
+        [[ "$(stat -c %u "$INSTALL_DIR")" != 0 || -n "$(find "$INSTALL_DIR" -maxdepth 0 -perm /022 -print)" ]]; then
+        error "配置目录须由 root 拥有，且组和其他用户无写入权限"; exit 1
     fi
-    ensure_docker
-    CUR_IMAGE="$DOCKER_IMAGE"
-    CUR_NET_MODE="$NET_MODE"
-    CUR_BIND_PORT="$BIND_PORT"
-    CUR_DASHBOARD_PORT="$DASHBOARD_PORT"
-    CUR_VHOST_HTTP_PORT="$VHOST_HTTP_PORT"
-    CUR_VHOST_HTTPS_PORT="$VHOST_HTTPS_PORT"
-    CUR_ALLOW_PORTS="$ALLOW_PORTS"
-    CUR_DASHBOARD_USER="$DASHBOARD_USER"
-    CUR_DASHBOARD_PWD="$(gen_random 16)"
-    CUR_AUTH_TOKEN="$(gen_random 32)"
-
-    write_configs
-    deploy_container
-    success "已重置面板密码与通信 Token！"
-    show_credentials
-}
-
-action_service() {
-    local op="$1"
-    if [[ ! -f "$COMPOSE_FILE" ]]; then
-        error "未找到 ${COMPOSE_FILE}，请先安装。"
-        return 1
+    if [[ -e "$ENV_FILE" ]] &&
+        [[ ! -f "$ENV_FILE" || -L "$ENV_FILE" || "$(stat -c %u "$ENV_FILE")" != 0 || -n "$(find "$ENV_FILE" -maxdepth 0 -perm /022 -print)" ]]; then
+        error ".env 须为 root 管理的普通文件"; exit 1
     fi
-    ensure_docker
-    (
-        cd "$INSTALL_DIR"
-        case "$op" in
-            start)   $COMPOSE_CMD up -d && success "FRPS 已启动。" ;;
-            stop)    $COMPOSE_CMD stop && success "FRPS 已停止。" ;;
-            restart) $COMPOSE_CMD restart && success "FRPS 已重启。" ;;
-            update)  $COMPOSE_CMD pull && $COMPOSE_CMD up -d && success "FRPS 已更新到最新镜像。" ;;
-            logs)    docker logs -f --tail 100 "$CONTAINER_NAME" ;;
-        esac
-    )
-}
+    if [[ -e "$CONF_FILE" && ! -f "$ENV_FILE" && "$op" != update ]]; then
+        error "已有 frps.toml 缺少配套 .env，无法自动导入凭证"; exit 1
+    fi
+    if [[ "$op" != install && ! -f "$UNIT_FILE" ]]; then
+        error "请先安装 frps.service"; exit 1
+    fi
+    stage=$(mktemp -d)
+    # 若新服务启动失败，恢复本次替换的文件和原服务状态。
+    finish() {
+        rc=$?
+        trap - EXIT
+        if (( rc != 0 && changed )); then
+            set +e
+            systemctl stop frps.service >/dev/null 2>&1
+            if (( ! was_enabled )); then systemctl disable frps.service >/dev/null 2>&1; fi
+            for i in "${!targets[@]}"; do
+                file="${targets[i]}"
+                if [[ -f "$stage/old.$i" ]]; then
+                    publish_file "$stage/old.$i" "$file" "$(stat -c %a "$stage/old.$i")"
+                else
+                    rm -f -- "$file"
+                fi
+            done
+            systemctl daemon-reload
+            if (( was_active )); then systemctl start frps.service; fi
+            error "部署失败，已尝试恢复原状态"
+        fi
+        rm -rf -- "$stage"
+        exit "$rc"
+    }
+    trap finish EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
-action_uninstall() {
-    warn "即将停止并移除 FRPS Docker 容器。"
-    read -rp "确认卸载？[y/N]: " confirm
-    [[ "$confirm" =~ ^[Yy]$ ]] || { info "已取消。"; return 0; }
+    binary="$INSTALL_DIR/frps"
+    if [[ ! -f "$UNIT_FILE" || ! -x "$binary" || "$op" == update || ( "$op" == install && -n "${FRPS_VERSION:-}" ) ]]; then
+        download_binary "$stage"
+        binary="$stage/frps"
+        targets+=("$INSTALL_DIR/frps"); sources+=("$binary"); modes+=(755)
+    fi
+    if [[ "$op" != update ]]; then
+        if [[ -f "$ENV_FILE" ]]; then load_env; fi
+        if [[ "$op" == reset ]]; then AUTO_YES=1; fi
+        prompt_params
+        if [[ "$op" == reset ]]; then
+            CUR_DASHBOARD_PWD=$(gen_random 16)
+            CUR_AUTH_TOKEN=$(gen_random 32)
+        fi
+        is_valid_port "$CUR_BIND_PORT" && is_valid_port "$CUR_DASHBOARD_PORT" &&
+            is_valid_port "$CUR_VHOST_HTTP_PORT" 1 && is_valid_port "$CUR_VHOST_HTTPS_PORT" 1 &&
+            is_valid_port_range "$CUR_ALLOW_PORTS" || { error "端口参数无效"; exit 1; }
+        [[ -n "$CUR_DASHBOARD_PWD" && -n "$CUR_AUTH_TOKEN" ]] || { error "凭证不能为空"; exit 1; }
+        write_configs "$stage"
+        if [[ "$op" == install && "$AUTO_YES" == 1 && -f "$CONF_FILE" ]]; then
+            cp -- "$CONF_FILE" "$stage/frps.toml"
+        fi
+        targets+=("$ENV_FILE" "$CONF_FILE" "$CRED_FILE")
+        sources+=("$stage/.env" "$stage/frps.toml" "$stage/credentials.txt")
+        modes+=(600 600 600)
+    fi
+    local config="$CONF_FILE"
+    [[ ! -f "$stage/frps.toml" ]] || config="$stage/frps.toml"
+    "$binary" verify -c "$config"
 
-    if [[ -f "$COMPOSE_FILE" ]] && detect_compose; then
-        (cd "$INSTALL_DIR" && $COMPOSE_CMD down) || true
+    if [[ "$op" == install ]]; then
+        cat > "$stage/frps.service" <<EOF
+# Managed by frps-ctl
+[Unit]
+Description=FRP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=$INSTALL_DIR
+ExecStart="$INSTALL_DIR/frps" -c "$CONF_FILE"
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        targets+=("$UNIT_FILE" "$SHORTCUT_PATH")
+        sources+=("$stage/frps.service" "$(realpath "$0")")
+        modes+=(644 755)
+    fi
+    if [[ ! -d "$INSTALL_DIR" ]]; then install -d -m 700 "$INSTALL_DIR"; fi
+    for i in "${!targets[@]}"; do
+        file="${targets[i]}"
+        if [[ -e "$file" ]]; then cp -p -- "$file" "$stage/old.$i"; fi
+    done
+    systemctl is-active --quiet frps.service && was_active=1
+    systemctl is-enabled --quiet frps.service 2>/dev/null && was_enabled=1
+    changed=1
+    for i in "${!targets[@]}"; do
+        publish_file "${sources[i]}" "${targets[i]}" "${modes[i]}"
+    done
+    systemctl daemon-reload
+    systemctl restart frps.service
+    sleep 1
+    systemctl is-active --quiet frps.service
+    if [[ "$op" == install ]]; then systemctl enable frps.service; fi
+    changed=0
+    if [[ "$op" != update ]]; then
+        open_firewall
+        show_credentials
     else
-        docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        success "FRPS 已更新到 $("$INSTALL_DIR/frps" --version)"
     fi
+)
 
-    read -rp "是否同时删除配置目录 ${INSTALL_DIR}（含凭证文件）？[y/N]: " del_dir
-    if [[ "$del_dir" =~ ^[Yy]$ ]]; then
-        rm -rf "$INSTALL_DIR"
-        success "已删除配置目录 ${INSTALL_DIR}。"
-    else
-        info "已保留配置目录 ${INSTALL_DIR}。"
+action_service() (
+    case "$1" in
+        update) deploy update ;;
+        logs) journalctl -u frps.service -f -n 100 ;;
+        status) systemctl --no-pager status frps.service ;;
+        start|stop|restart) lock_changes; check_unit; systemctl "$1" frps.service ;;
+    esac
+)
+
+action_uninstall() (
+    lock_changes
+    check_unit
+    [[ -f "$UNIT_FILE" ]] || { error "尚未安装"; exit 1; }
+    read -rp "停止并卸载 frps.service？[y/N]: " confirm
+    [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+    systemctl disable --now frps.service
+    rm -f -- "$UNIT_FILE" "$INSTALL_DIR/frps" "$SHORTCUT_PATH"
+    systemctl daemon-reload
+    read -rp "同时删除配置和凭证？[y/N]: " confirm
+    if [[ "$confirm" =~ ^[Yy]$ ]]; then
+        rm -f -- "$ENV_FILE" "$CONF_FILE" "$CRED_FILE"
+        rmdir -- "$INSTALL_DIR" 2>/dev/null || true
     fi
-
-    rm -f "$SHORTCUT_PATH"
-    success "FRPS 卸载完成。"
-}
+    success "FRPS 已卸载"
+)
 
 get_status_badge() {
-    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER_NAME"; then
-        echo -e "${GREEN}运行中${NC}"
-    elif command -v docker >/dev/null 2>&1 && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER_NAME"; then
-        echo -e "${YELLOW}已停止${NC}"
-    else
-        echo -e "${RED}未安装${NC}"
-    fi
+    systemctl is-active frps.service 2>/dev/null || true
 }
 
 show_menu() {
     while true; do
         echo ""
         echo -e "${CYAN}==================================================${NC}"
-        echo -e "${BOLD}   仿宝塔 Docker FRPS 一键管理脚本 (frps-ctl)${NC}"
+        echo -e "${BOLD}   systemd FRPS 一键管理脚本 (frps-ctl)${NC}"
         echo -e "   当前状态: $(get_status_badge)   目录: ${INSTALL_DIR}"
         echo -e "${CYAN}==================================================${NC}"
         echo "  1. 一键安装 / 重新部署 FRPS"
@@ -619,16 +565,16 @@ show_menu() {
         echo "  6. 启动 FRPS"
         echo "  7. 停止 FRPS"
         echo "  8. 查看实时日志 (Ctrl+C 退出)"
-        echo "  9. 更新 Docker 镜像到最新版"
+        echo "  9. 更新 FRPS 官方二进制"
         echo " 10. 卸载 FRPS"
         echo "  0. 退出"
         echo -e "${CYAN}==================================================${NC}"
         read -rp "请输入选项 [0-10]: " choice
         case "$choice" in
-            1)  action_install ;;
+            1)  deploy install ;;
             2)  show_credentials ;;
-            3)  action_modify ;;
-            4)  action_reset_credentials ;;
+            3)  deploy modify ;;
+            4)  deploy reset ;;
             5)  action_service restart ;;
             6)  action_service start ;;
             7)  action_service stop ;;
@@ -644,20 +590,30 @@ show_menu() {
 # ========================== 入口 ==========================
 main() {
     check_root
+    local current_dir
+    current_dir=$(systemctl show frps.service -p WorkingDirectory --value 2>/dev/null || true)
+    INSTALL_DIR=${INSTALL_DIR:-${current_dir:-/opt/frps}}
+    [[ "$INSTALL_DIR" =~ ^/[a-zA-Z0-9_./[:space:]-]+$ && "$INSTALL_DIR" != *$'\n'* && "$(realpath -m "$INSTALL_DIR")" == "$INSTALL_DIR" && "$INSTALL_DIR" != "/" ]] || {
+        error "请使用专用配置目录的绝对路径"; exit 1;
+    }
+    ENV_FILE="$INSTALL_DIR/.env"
+    CONF_FILE="$INSTALL_DIR/frps.toml"
+    CRED_FILE="$INSTALL_DIR/credentials.txt"
     case "${1:-}" in
         -y|--yes|install)
             AUTO_YES=1
-            action_install
+            deploy install
             ;;
         info|cred|credentials)
             show_credentials
             ;;
-        restart|start|stop|update|logs)
+        restart|start|stop|update|logs|status)
             action_service "$1"
             ;;
-        *)
+        "")
             show_menu
             ;;
+        *) error "未知命令 $1"; exit 2 ;;
     esac
 }
 
